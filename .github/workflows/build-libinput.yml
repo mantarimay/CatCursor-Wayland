@@ -42,7 +42,7 @@ jobs:
           BASE_SEMVER="${BASE_SEMVER%%-*}"
 
           python3 - << EOF
-          import re
+          import os, re
           with open("Cargo.toml", "r") as f:
               c = f.read()
           c = re.sub(r'^version\s*=\s*"[^"]*"', 'version = "${BASE_SEMVER}"', c, count=1, flags=re.M)
@@ -52,8 +52,19 @@ jobs:
           with open("crates/catcursor/src/main.rs", "r") as f:
               m = f.read()
           m = re.sub(r'const VERSION: &str = "[^"]*";', 'const VERSION: &str = "${APP_VER}";', m, count=1)
+          m = m.replace("by Kyyoa", "by Kyyoa (Universal Wayland fork by mantarimay)")
           with open("crates/catcursor/src/main.rs", "w") as f:
               f.write(m)
+
+          if os.path.exists("dashboard/catcursor-settings"):
+              with open("dashboard/catcursor-settings", "r") as f:
+                  d = f.read()
+              d = re.sub(r'v\d+\.\d+\.\d+', 'v${APP_VER}', d)
+              d = d.replace("CatCursor-RS · by Kyyoa", "CatCursor-Wayland · by mantarimay")
+              d = d.replace("CatCursor-RS", "CatCursor-Wayland")
+              d = d.replace("by Kyyoa", "by mantarimay")
+              with open("dashboard/catcursor-settings", "w") as f:
+                  f.write(d)
           EOF
 
       - name: Create cpp/libinput_shim.c
@@ -461,7 +472,7 @@ jobs:
           Name=CatCursor
           Comment=Desktop cat cursor companion (Universal Wayland + libinput)
           Exec=catcursor-toggle
-          Icon=catcursor
+          Icon=/usr/share/icons/hicolor/scalable/apps/catcursor.svg
           Terminal=false
           Type=Application
           Categories=Utility;
@@ -472,7 +483,7 @@ jobs:
           Name=CatCursor Settings
           Comment=Configure CatCursor companion
           Exec=catcursor-settings
-          Icon=catcursor
+          Icon=/usr/share/icons/hicolor/scalable/apps/catcursor.svg
           Terminal=false
           Type=Application
           Categories=Settings;Utility;
@@ -507,6 +518,9 @@ jobs:
             udevadm control --reload-rules >/dev/null 2>&1 || true
             udevadm trigger --subsystem-match=input >/dev/null 2>&1 || true
           fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          fi
           EOF
           cp -r stage/usr rpmbuild/SOURCES/
           rpmbuild --define "_topdir $(pwd)/rpmbuild" -bb rpmbuild/SPECS/catcursor-rs.spec
@@ -531,6 +545,9 @@ jobs:
           if command -v udevadm >/dev/null 2>&1; then
             udevadm control --reload-rules >/dev/null 2>&1 || true
             udevadm trigger --subsystem-match=input >/dev/null 2>&1 || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
           fi
           EOF
             chmod 755 deb_pkg/DEBIAN/postinst
@@ -564,6 +581,9 @@ jobs:
               udevadm control --reload-rules >/dev/null 2>&1 || true
               udevadm trigger --subsystem-match=input >/dev/null 2>&1 || true
             fi
+            if command -v update-desktop-database >/dev/null 2>&1; then
+              update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+            fi
           }
 
           post_upgrade() {
@@ -574,6 +594,7 @@ jobs:
 
             mkdir -p "portable/catcursor-rs-${APP_VER}-linux-${ARCH}"
             cp -r stage/usr/* "portable/catcursor-rs-${APP_VER}-linux-${ARCH}/"
+            sed -i 's|/usr/share/icons/hicolor/scalable/apps/catcursor.svg|catcursor|g' "portable/catcursor-rs-${APP_VER}-linux-${ARCH}/share/applications/"*.desktop
             cat << 'EOF' > "portable/catcursor-rs-${APP_VER}-linux-${ARCH}/install-local.sh"
           #!/usr/bin/env bash
           set -e
@@ -583,6 +604,9 @@ jobs:
           cp -f share/applications/* "$PREFIX/share/applications/"
           cp -f share/icons/hicolor/scalable/apps/* "$PREFIX/share/icons/hicolor/scalable/apps/" 2>/dev/null || true
           cp -rf share/catcursor/* "$PREFIX/share/catcursor/" 2>/dev/null || true
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true
+          fi
           echo "Terpasang di $PREFIX/bin! Jalankan: sudo usermod -aG input \$USER (lalu re-login)."
           EOF
             chmod +x "portable/catcursor-rs-${APP_VER}-linux-${ARCH}/install-local.sh"
