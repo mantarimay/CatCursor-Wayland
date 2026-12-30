@@ -438,7 +438,7 @@ jobs:
           mkdir -p out out_rpm
 
           STAGE="stage/usr"
-          mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/icons/hicolor/scalable/apps" "$STAGE/share/catcursor"
+          mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/icons/hicolor/scalable/apps" "$STAGE/share/catcursor" "$STAGE/lib/udev/rules.d"
           install -m 755 target/release/catcursor "$STAGE/bin/catcursor"
           install -m 755 target/release/catcursor-ev "$STAGE/bin/catcursor-ev"
           if [ -f dashboard/catcursor-settings ]; then
@@ -451,6 +451,10 @@ jobs:
             install -m 644 assets/catcursor.svg "$STAGE/share/icons/hicolor/scalable/apps/catcursor.svg"
           fi
           cp -r assets docs "$STAGE/share/catcursor/" 2>/dev/null || true
+
+          cat << 'EOF' > "$STAGE/lib/udev/rules.d/99-catcursor-input.rules"
+          KERNEL=="event*", SUBSYSTEM=="input", TAG+="uaccess"
+          EOF
 
           cat << 'EOF' > "$STAGE/share/applications/catcursor.desktop"
           [Desktop Entry]
@@ -496,9 +500,13 @@ jobs:
           /usr/share/applications/*.desktop
           /usr/share/icons/hicolor/scalable/apps/*
           /usr/share/catcursor
+          /usr/lib/udev/rules.d/99-catcursor-input.rules
 
           %post
-          echo "CATCURSOR NOTE: Pastikan user Anda masuk grup 'input' (sudo usermod -aG input \$USER) lalu re-login."
+          if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules >/dev/null 2>&1 || true
+            udevadm trigger --subsystem-match=input >/dev/null 2>&1 || true
+          fi
           EOF
           cp -r stage/usr rpmbuild/SOURCES/
           rpmbuild --define "_topdir $(pwd)/rpmbuild" -bb rpmbuild/SPECS/catcursor-rs.spec
@@ -520,7 +528,10 @@ jobs:
           EOF
             cat << 'EOF' > deb_pkg/DEBIAN/postinst
           #!/bin/sh
-          echo "CATCURSOR NOTE: Pastikan user Anda masuk grup 'input' (sudo usermod -aG input \$USER) lalu re-login."
+          if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules >/dev/null 2>&1 || true
+            udevadm trigger --subsystem-match=input >/dev/null 2>&1 || true
+          fi
           EOF
             chmod 755 deb_pkg/DEBIAN/postinst
             dpkg-deb --build deb_pkg "out/catcursor-rs_${PKG_VER}_${DEB_ARCH}.deb"
@@ -549,7 +560,14 @@ jobs:
           EOF
             cat << 'EOF' > arch_pkg/.INSTALL
           post_install() {
-            echo "==> Pastikan user masuk grup 'input': sudo usermod -aG input \$USER (lalu logout/login)."
+            if command -v udevadm >/dev/null 2>&1; then
+              udevadm control --reload-rules >/dev/null 2>&1 || true
+              udevadm trigger --subsystem-match=input >/dev/null 2>&1 || true
+            fi
+          }
+
+          post_upgrade() {
+            post_install
           }
           EOF
             tar --zstd -cf "out/catcursor-rs-${ARCH_VER}-1-${ARCH}.pkg.tar.zst" -C arch_pkg .PKGINFO .INSTALL usr
