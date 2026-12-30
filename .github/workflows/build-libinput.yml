@@ -177,7 +177,7 @@ jobs:
           }
           EOF
 
-      - name: Patch crates/catcursor/build.rs and crates/catcursor/src/main.rs
+      - name: Patch build.rs, overlay.rs, and main.rs
         run: |
           python3 - << 'EOF'
           # 1. Patch build.rs
@@ -203,7 +203,86 @@ jobs:
           with open("crates/catcursor/build.rs", "w") as f:
               f.write(b_code)
 
-          # 2. Patch main.rs
+          # 2. Patch overlay.rs (Jadikan HyprIpc opsional & deteksi ukuran layar Niri/fallback)
+          with open("crates/catcursor/src/overlay.rs", "r") as f:
+              o_code = f.read()
+
+          o_code = o_code.replace("hypr: HyprIpc,", "hypr: Option<HyprIpc>,", 1)
+
+          old_connect = '''    pub fn connect() -> Result<Self, &'static str> {
+                  let hypr = HyprIpc::connect().ok_or(
+                      "Hyprland IPC not found (HYPRLAND_INSTANCE_SIGNATURE / XDG_RUNTIME_DIR missing).",
+                  )?;
+                  let (mon_w, mon_h, reserved_bottom) = hypr.query_monitor();
+                  let fullscreen = hypr.query_fullscreen();
+                  let wl = WaylandOverlay::connect().ok_or("failed to connect to Wayland wlr-layer-shell overlay.")?;
+                  let ev_sock = EventSocket::bind();
+                  Ok(Self { wl, hypr, ev_sock, mon_w, mon_h, reserved_bottom, fullscreen })
+              }'''
+
+          new_connect = '''    pub fn connect() -> Result<Self, &'static str> {
+                  let hypr = HyprIpc::connect();
+                  let (mut mon_w, mut mon_h, reserved_bottom) = if let Some(ref h) = hypr {
+                      h.query_monitor()
+                  } else {
+                      let (mut w, mut h) = (1366, 768);
+                      if let Ok(out) = std::process::Command::new("niri").args(["msg", "outputs"]).output() {
+                          let text = String::from_utf8_lossy(&out.stdout);
+                          for line in text.lines() {
+                              if let Some(rest) = line.trim().strip_prefix("Logical size:") {
+                                  if let Some((lw, lh)) = rest.trim().split_once('x') {
+                                      if let (Ok(pw), Ok(ph)) = (lw.trim().parse::<i32>(), lh.trim().parse::<i32>()) {
+                                          w = pw;
+                                          h = ph;
+                                          break;
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      (w, h, 0)
+                  };
+                  let fullscreen = hypr.as_ref().map(|h| h.query_fullscreen()).unwrap_or(false);
+                  let wl = WaylandOverlay::connect().ok_or("failed to connect to Wayland wlr-layer-shell overlay.")?;
+                  let ev_sock = EventSocket::bind();
+                  Ok(Self { wl, hypr, ev_sock, mon_w, mon_h, reserved_bottom, fullscreen })
+              }'''
+
+          assert old_connect in o_code, "Target connect di overlay.rs tidak ditemukan"
+          o_code = o_code.replace(old_connect, new_connect, 1)
+
+          old_poll = '''        let mut mon_changed = false;
+                  self.hypr.poll_events(&mut self.fullscreen, &mut mon_changed);
+                  if mon_changed {
+                      let (nw, nh, nr) = self.hypr.query_monitor();
+                      self.mon_w = nw;
+                      self.mon_h = nh;
+                      self.reserved_bottom = nr;
+                  }'''
+
+          new_poll = '''        let mut mon_changed = false;
+                  if let Some(ref mut h) = self.hypr {
+                      h.poll_events(&mut self.fullscreen, &mut mon_changed);
+                      if mon_changed {
+                          let (nw, nh, nr) = h.query_monitor();
+                          self.mon_w = nw;
+                          self.mon_h = nh;
+                          self.reserved_bottom = nr;
+                      }
+                  }'''
+
+          assert old_poll in o_code, "Target poll_dispatch di overlay.rs tidak ditemukan"
+          o_code = o_code.replace(old_poll, new_poll, 1)
+
+          old_cpos = 'pub fn cursor_pos(&self) -> Option<(f64, f64)> { self.hypr.cursor_pos() }'
+          new_cpos = 'pub fn cursor_pos(&self) -> Option<(f64, f64)> { self.hypr.as_ref().and_then(|h| h.cursor_pos()) }'
+          assert old_cpos in o_code, "Target cursor_pos di overlay.rs tidak ditemukan"
+          o_code = o_code.replace(old_cpos, new_cpos, 1)
+
+          with open("crates/catcursor/src/overlay.rs", "w") as f:
+              f.write(o_code)
+
+          # 3. Patch main.rs
           with open("crates/catcursor/src/main.rs", "r") as f:
               m_code = f.read()
 
@@ -267,7 +346,7 @@ jobs:
           with open("crates/catcursor/src/main.rs", "w") as f:
               f.write(m_code)
 
-          print("SUKSES: Patched build.rs & main.rs untuk libinput!")
+          print("SUKSES: Patched build.rs, overlay.rs & main.rs untuk libinput!")
           EOF
 
       - name: Build release binaries
