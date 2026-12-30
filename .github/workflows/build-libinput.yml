@@ -52,7 +52,9 @@ jobs:
           with open("crates/catcursor/src/main.rs", "r") as f:
               m = f.read()
           m = re.sub(r'const VERSION: &str = "[^"]*";', 'const VERSION: &str = "${APP_VER}";', m, count=1)
-          m = m.replace("by Kyyoa", "by Kyyoa (Universal Wayland fork by mantarimay)")
+          m = m.replace("CatCursor-RS", "CatCursor-Wayland")
+          m = m.replace("by Kyyoa", "by mantarimay")
+          m = m.replace(" (Unified Rust host · Linux / Windows / macOS)", "")
           with open("crates/catcursor/src/main.rs", "w") as f:
               f.write(m)
 
