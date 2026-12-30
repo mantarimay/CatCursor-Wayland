@@ -1,22 +1,26 @@
-name: Build CatCursor-RS (Universal Wayland + Full Touchpad libinput)
+name: Build & Release CatCursor-RS (Universal Wayland + libinput)
 
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  build-packages:
     runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - name: Install build & packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libwayland-bin pkg-config libinput-dev libudev-dev gcc
+          sudo apt-get install -y libwayland-dev libwayland-bin pkg-config libinput-dev libudev-dev gcc rpm zstd tar gzip
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,7 +56,6 @@ jobs:
           static size_t g_ev_head = 0;
           static size_t g_ev_tail = 0;
 
-          /* State untuk swipe gesture 3/4 jari */
           static int g_swipe_fingers = 0;
           static double g_swipe_dx = 0.0;
           static double g_swipe_dy = 0.0;
@@ -69,7 +72,6 @@ jobs:
           static void configure_touchpad(struct libinput_device *dev) {
               if (libinput_device_config_tap_get_finger_count(dev) > 0) {
                   libinput_device_config_tap_set_enabled(dev, LIBINPUT_CONFIG_TAP_ENABLED);
-                  /* 1-tap = Left, 2-tap = Right, 3-tap = Middle */
                   libinput_device_config_tap_set_button_map(dev, LIBINPUT_CONFIG_TAP_MAP_LRM);
                   libinput_device_config_tap_set_drag_enabled(dev, LIBINPUT_CONFIG_DRAG_ENABLED);
               }
@@ -155,7 +157,6 @@ jobs:
                           if (libinput_event_pointer_has_axis(p, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
                               h = libinput_event_pointer_get_scroll_value(p, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
                           }
-                          /* Vertical scroll & Horizontal side-scroll */
                           if (fabs(v) >= fabs(h) && fabs(v) > 0.1) {
                               push_ev(v < 0.0 ? 'U' : 'D');
                           } else if (fabs(h) > 0.1) {
@@ -176,7 +177,6 @@ jobs:
                                   push_ev(g_swipe_dy < 0.0 ? 'U' : 'D');
                                   g_swipe_triggered = true;
                               } else if (fabs(g_swipe_dx) > 28.0) {
-                                  /* 3/4-finger swipe kiri/kanan: trigger roll atau meow */
                                   push_ev(g_swipe_fingers == 4 ? 'm' : (g_swipe_dx < 0.0 ? 'U' : 'D'));
                                   g_swipe_triggered = true;
                               }
@@ -232,10 +232,9 @@ jobs:
           }
           EOF
 
-      - name: Patch build.rs, overlay.rs, and main.rs for Universal Wayland
+      - name: Patch build.rs, overlay.rs, and main.rs
         run: |
           python3 - << 'EOF'
-          # 1. Patch build.rs
           with open("crates/catcursor/build.rs", "r") as f:
               b_code = f.read()
 
@@ -243,8 +242,7 @@ jobs:
           new_ar = '''let li_o = out_dir.join("libinput_shim.o");
               run(Command::new("gcc").args(["-O2", "-Wall", "-Wextra", "-fPIC", "-c"]).arg(cpp_dir.join("libinput_shim.c")).arg("-o").arg(&li_o), "gcc libinput_shim.c");
               run(Command::new("ar").args(["rcs"]).arg(&lib).arg(&shim_o).arg(&li_o).arg(&xdg_o).arg(&ls_o), "ar libcatcursor_shim.a");'''
-
-          assert old_ar in b_code, "Target ar di build.rs tidak ditemukan"
+          assert old_ar in b_code
           b_code = b_code.replace(old_ar, new_ar, 1)
 
           old_link = 'println!("cargo:rustc-link-lib=dylib=wayland-client");'
@@ -252,14 +250,12 @@ jobs:
               println!("cargo:rustc-link-lib=dylib=input");
               println!("cargo:rustc-link-lib=dylib=udev");
               println!("cargo:rustc-link-lib=dylib=m");'''
-
-          assert old_link in b_code, "Target link di build.rs tidak ditemukan"
+          assert old_link in b_code
           b_code = b_code.replace(old_link, new_link, 1)
 
           with open("crates/catcursor/build.rs", "w") as f:
               f.write(b_code)
 
-          # 2. Patch overlay.rs
           with open("crates/catcursor/src/overlay.rs", "r") as f:
               o_code = f.read()
 
@@ -309,8 +305,7 @@ jobs:
                   let ev_sock = EventSocket::bind();
                   Ok(Self { wl, hypr, ev_sock, mon_w, mon_h, reserved_bottom, fullscreen })
               }'''
-
-          assert old_connect in o_code, "Target connect di overlay.rs tidak ditemukan"
+          assert old_connect in o_code
           o_code = o_code.replace(old_connect, new_connect, 1)
 
           old_poll = '''        let mut mon_changed = false;
@@ -332,19 +327,17 @@ jobs:
                           self.reserved_bottom = nr;
                       }
                   }'''
-
-          assert old_poll in o_code, "Target poll_dispatch di overlay.rs tidak ditemukan"
+          assert old_poll in o_code
           o_code = o_code.replace(old_poll, new_poll, 1)
 
           old_cpos = 'pub fn cursor_pos(&self) -> Option<(f64, f64)> { self.hypr.cursor_pos() }'
           new_cpos = 'pub fn cursor_pos(&self) -> Option<(f64, f64)> { self.hypr.as_ref().and_then(|h| h.cursor_pos()) }'
-          assert old_cpos in o_code, "Target cursor_pos di overlay.rs tidak ditemukan"
+          assert old_cpos in o_code
           o_code = o_code.replace(old_cpos, new_cpos, 1)
 
           with open("crates/catcursor/src/overlay.rs", "w") as f:
               f.write(o_code)
 
-          # 3. Patch main.rs
           with open("crates/catcursor/src/main.rs", "r") as f:
               m_code = f.read()
 
@@ -357,8 +350,7 @@ jobs:
           }
 
           static RUNNING: AtomicBool = AtomicBool::new(true);'''
-
-          assert 'static RUNNING: AtomicBool = AtomicBool::new(true);' in m_code, "Target RUNNING di main.rs tidak ditemukan"
+          assert 'static RUNNING: AtomicBool = AtomicBool::new(true);' in m_code
           m_code = m_code.replace('static RUNNING: AtomicBool = AtomicBool::new(true);', ffi_decl, 1)
 
           old_init = 'let (mut mon_w, mut mon_h, mut reserved_bottom) = host.monitor_info();'
@@ -367,16 +359,14 @@ jobs:
               if host.cursor_pos().is_none() {
                   unsafe { cc_li_start(mon_w as f64, mon_h as f64); }
               }'''
-
-          assert old_init in m_code, "Target monitor_info di main.rs tidak ditemukan"
+          assert old_init in m_code
           m_code = m_code.replace(old_init, new_init, 1)
 
           old_bounds = 'eng.set_bounds(mon_w as f64, mon_h as f64);'
           new_bounds = '''eng.set_bounds(mon_w as f64, mon_h as f64);
                       #[cfg(target_os = "linux")]
                       unsafe { cc_li_set_bounds(mon_w as f64, mon_h as f64); }'''
-
-          assert old_bounds in m_code, "Target set_bounds di main.rs tidak ditemukan"
+          assert old_bounds in m_code
           m_code = m_code.replace(old_bounds, new_bounds, 1)
 
           old_pos = 'if let Some((nx, ny)) = host.cursor_pos() {'
@@ -391,8 +381,7 @@ jobs:
                   None
               });
               if let Some((nx, ny)) = pos {'''
-
-          assert old_pos in m_code, "Target cursor_pos di main.rs tidak ditemukan"
+          assert old_pos in m_code
           m_code = m_code.replace(old_pos, new_pos, 1)
 
           old_ev = 'let n = host.poll_events(&mut ev_buf);'
@@ -401,28 +390,171 @@ jobs:
               if n < ev_buf.len() {
                   n += unsafe { cc_li_poll_events(ev_buf[n..].as_mut_ptr(), ev_buf.len() - n) };
               }'''
-
-          assert old_ev in m_code, "Target poll_events di main.rs tidak ditemukan"
+          assert old_ev in m_code
           m_code = m_code.replace(old_ev, new_ev, 1)
 
           with open("crates/catcursor/src/main.rs", "w") as f:
               f.write(m_code)
-
-          print("SUKSES: Patched untuk Universal Wayland + Full Touchpad Gestures!")
           EOF
 
       - name: Build release binaries
         run: cargo build --release
 
-      - name: Package artifacts
+      - name: Build RPM, DEB, Arch & Portable Tarball
         run: |
-          mkdir -p dist
-          cp target/release/catcursor dist/
-          cp target/release/catcursor-ev dist/
-          chmod +x dist/catcursor dist/catcursor-ev
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            VERSION="1.0.0"
+          fi
+          ARCH="x86_64"
+          DEB_ARCH="amd64"
+          mkdir -p out out_rpm
 
-      - name: Upload Build Artifact
+          # 1. Stage standar Linux FHS (/usr)
+          STAGE="stage/usr"
+          mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/icons/hicolor/scalable/apps" "$STAGE/share/catcursor"
+          install -m 755 target/release/catcursor "$STAGE/bin/catcursor"
+          install -m 755 target/release/catcursor-ev "$STAGE/bin/catcursor-ev"
+          if [ -f dashboard/catcursor-settings ]; then
+            install -m 755 dashboard/catcursor-settings "$STAGE/bin/catcursor-settings"
+          fi
+          if [ -f scripts/catcursor-toggle ]; then
+            install -m 755 scripts/catcursor-toggle "$STAGE/bin/catcursor-toggle"
+          fi
+          if [ -f assets/catcursor.svg ]; then
+            install -m 644 assets/catcursor.svg "$STAGE/share/icons/hicolor/scalable/apps/catcursor.svg"
+          fi
+          cp -r assets docs "$STAGE/share/catcursor/" 2>/dev/null || true
+
+          cat << 'EOF' > "$STAGE/share/applications/catcursor.desktop"
+          [Desktop Entry]
+          Name=CatCursor
+          Comment=Desktop cat cursor companion (Universal Wayland + libinput)
+          Exec=catcursor-toggle
+          Icon=catcursor
+          Terminal=false
+          Type=Application
+          Categories=Utility;
+          EOF
+
+          cat << 'EOF' > "$STAGE/share/applications/catcursor-settings.desktop"
+          [Desktop Entry]
+          Name=CatCursor Settings
+          Comment=Configure CatCursor companion
+          Exec=catcursor-settings
+          Icon=catcursor
+          Terminal=false
+          Type=Application
+          Categories=Settings;Utility;
+          EOF
+
+          # 2. Build Fedora / openSUSE / RHEL (.rpm) -> masuk ke out_rpm & out
+          mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat << EOF > rpmbuild/SPECS/catcursor-rs.spec
+          Name:           catcursor-rs
+          Version:        ${VERSION}
+          Release:        1%{?dist}
+          Summary:        Ultra-lightweight pure-Rust desktop cat companion (Universal Wayland + libinput)
+          License:        MIT
+          Requires:       wayland-libs-client, libinput, systemd-libs, gtk3, python3-gobject
+
+          %description
+          Pure-Rust desktop cat companion for Wayland with universal libinput pointer and touchpad gesture support.
+
+          %install
+          mkdir -p %{buildroot}/usr
+          cp -r %{_sourcedir}/usr/* %{buildroot}/usr/
+
+          %files
+          /usr/bin/*
+          /usr/share/applications/*.desktop
+          /usr/share/icons/hicolor/scalable/apps/*
+          /usr/share/catcursor
+
+          %post
+          echo "CATCURSOR NOTE: Pastikan user Anda masuk grup 'input' (sudo usermod -aG input \$USER) lalu re-login."
+          EOF
+          cp -r stage/usr rpmbuild/SOURCES/
+          rpmbuild --define "_topdir $(pwd)/rpmbuild" -bb rpmbuild/SPECS/catcursor-rs.spec
+          cp rpmbuild/RPMS/${ARCH}/*.rpm out_rpm/
+          cp rpmbuild/RPMS/${ARCH}/*.rpm out/
+
+          # 3. Build Debian / Ubuntu (.deb) -> hanya untuk GitHub Release
+          if startsWith="${GITHUB_REF}"; [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            mkdir -p deb_pkg/DEBIAN
+            cp -r stage/usr deb_pkg/
+            cat << EOF > deb_pkg/DEBIAN/control
+          Package: catcursor-rs
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Depends: libwayland-client0, libinput10, libudev1, python3-gi, gir1.2-gtk-3.0
+          Maintainer: mantarimay
+          Description: Ultra-lightweight pure-Rust desktop cat companion (Universal Wayland + libinput)
+          EOF
+            cat << 'EOF' > deb_pkg/DEBIAN/postinst
+          #!/bin/sh
+          echo "CATCURSOR NOTE: Pastikan user Anda masuk grup 'input' (sudo usermod -aG input \$USER) lalu re-login."
+          EOF
+            chmod 755 deb_pkg/DEBIAN/postinst
+            dpkg-deb --build deb_pkg "out/catcursor-rs_${VERSION}_${DEB_ARCH}.deb"
+
+            # 4. Build Arch Linux (.pkg.tar.zst) -> hanya untuk GitHub Release
+            mkdir -p arch_pkg
+            cp -r stage/usr arch_pkg/
+            SIZE_BYTES=$(du -sb arch_pkg/usr | awk '{print $1}')
+            BUILD_DATE=$(date +%s)
+            cat << EOF > arch_pkg/.PKGINFO
+          pkgname = catcursor-rs
+          pkgbase = catcursor-rs
+          pkgver = ${VERSION}-1
+          pkgdesc = Ultra-lightweight pure-Rust desktop cat companion (Universal Wayland + libinput)
+          url = https://github.com/mantarimay/CatCursor-RS
+          builddate = ${BUILD_DATE}
+          packager = mantarimay
+          size = ${SIZE_BYTES}
+          arch = ${ARCH}
+          license = MIT
+          depend = wayland
+          depend = libinput
+          depend = systemd-libs
+          depend = gtk3
+          depend = python-gobject
+          EOF
+            cat << 'EOF' > arch_pkg/.INSTALL
+          post_install() {
+            echo "==> Pastikan user masuk grup 'input': sudo usermod -aG input \$USER (lalu logout/login)."
+          }
+          EOF
+            tar --zstd -cf "out/catcursor-rs-${VERSION}-1-${ARCH}.pkg.tar.zst" -C arch_pkg .PKGINFO .INSTALL usr
+
+            # 5. Build Universal Portable Tarball (.tar.gz) -> hanya untuk GitHub Release
+            mkdir -p "portable/catcursor-rs-${VERSION}-linux-${ARCH}"
+            cp -r stage/usr/* "portable/catcursor-rs-${VERSION}-linux-${ARCH}/"
+            cat << 'EOF' > "portable/catcursor-rs-${VERSION}-linux-${ARCH}/install-local.sh"
+          #!/usr/bin/env bash
+          set -e
+          PREFIX="${HOME}/.local"
+          mkdir -p "$PREFIX/bin" "$PREFIX/share/applications" "$PREFIX/share/icons/hicolor/scalable/apps" "$PREFIX/share/catcursor"
+          cp -f bin/* "$PREFIX/bin/"
+          cp -f share/applications/* "$PREFIX/share/applications/"
+          cp -f share/icons/hicolor/scalable/apps/* "$PREFIX/share/icons/hicolor/scalable/apps/" 2>/dev/null || true
+          cp -rf share/catcursor/* "$PREFIX/share/catcursor/" 2>/dev/null || true
+          echo "Terpasang di $PREFIX/bin! Jalankan: sudo usermod -aG input \$USER (lalu re-login)."
+          EOF
+            chmod +x "portable/catcursor-rs-${VERSION}-linux-${ARCH}/install-local.sh"
+            tar -czf "out/catcursor-rs-${VERSION}-linux-${ARCH}.tar.gz" -C portable "catcursor-rs-${VERSION}-linux-${ARCH}"
+          fi
+
+      - name: Upload RPM Artifact (Actions)
         uses: actions/upload-artifact@v4
         with:
-          name: catcursor-rs-universal-wayland-touchpad
-          path: dist/
+          name: catcursor-rs-rpm
+          path: out_rpm/*.rpm
+
+      - name: Publish GitHub Release (All Formats on Tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
