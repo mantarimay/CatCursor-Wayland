@@ -1,4 +1,4 @@
-name: Build CatCursor-RS (Linux libinput)
+name: Build CatCursor-RS (Universal Wayland + libinput)
 
 on:
   workflow_dispatch:
@@ -42,10 +42,10 @@ jobs:
           static pthread_t g_thread;
           static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
-          static double g_x = 683.0;
-          static double g_y = 384.0;
-          static double g_max_w = 1366.0;
-          static double g_max_h = 768.0;
+          static double g_x = 960.0;
+          static double g_y = 540.0;
+          static double g_max_w = 1920.0;
+          static double g_max_h = 1080.0;
 
           static uint8_t g_ev_queue[128];
           static size_t g_ev_head = 0;
@@ -142,8 +142,8 @@ jobs:
 
           void cc_li_start(double w, double h) {
               if (atomic_exchange(&g_running, true)) return;
-              g_max_w = w > 1.0 ? w : 1366.0;
-              g_max_h = h > 1.0 ? h : 768.0;
+              g_max_w = w > 1.0 ? w : 1920.0;
+              g_max_h = h > 1.0 ? h : 1080.0;
               g_x = g_max_w * 0.5;
               g_y = g_max_h * 0.5;
               pthread_create(&g_thread, NULL, libinput_worker, NULL);
@@ -177,7 +177,7 @@ jobs:
           }
           EOF
 
-      - name: Patch build.rs, overlay.rs, and main.rs
+      - name: Patch build.rs, overlay.rs, and main.rs for Universal Wayland
         run: |
           python3 - << 'EOF'
           # 1. Patch build.rs
@@ -203,7 +203,7 @@ jobs:
           with open("crates/catcursor/build.rs", "w") as f:
               f.write(b_code)
 
-          # 2. Patch overlay.rs (Jadikan HyprIpc opsional & deteksi ukuran layar Niri/fallback)
+          # 2. Patch overlay.rs (Universal Wayland: tidak bergantung pada Hyprland / Niri CLI)
           with open("crates/catcursor/src/overlay.rs", "r") as f:
               o_code = f.read()
 
@@ -222,19 +222,25 @@ jobs:
 
           new_connect = '''    pub fn connect() -> Result<Self, &'static str> {
                   let hypr = HyprIpc::connect();
-                  let (mut mon_w, mut mon_h, reserved_bottom) = if let Some(ref h) = hypr {
+                  let (mon_w, mon_h, reserved_bottom) = if let Some(ref h) = hypr {
                       h.query_monitor()
                   } else {
-                      let (mut w, mut h) = (1366, 768);
-                      if let Ok(out) = std::process::Command::new("niri").args(["msg", "outputs"]).output() {
-                          let text = String::from_utf8_lossy(&out.stdout);
-                          for line in text.lines() {
-                              if let Some(rest) = line.trim().strip_prefix("Logical size:") {
-                                  if let Some((lw, lh)) = rest.trim().split_once('x') {
-                                      if let (Ok(pw), Ok(ph)) = (lw.trim().parse::<i32>(), lh.trim().parse::<i32>()) {
-                                          w = pw;
-                                          h = ph;
-                                          break;
+                      let (mut w, mut h) = (1920, 1080);
+                      if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+                          for entry in entries.flatten() {
+                              let status = std::fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+                              if status.trim() == "connected" {
+                                  if let Ok(modes) = std::fs::read_to_string(entry.path().join("modes")) {
+                                      if let Some(first) = modes.lines().next() {
+                                          if let Some((mw, mh)) = first.trim().split_once('x') {
+                                              if let (Ok(pw), Ok(ph)) = (mw.parse::<i32>(), mh.parse::<i32>()) {
+                                                  if pw > 0 && ph > 0 {
+                                                      w = pw;
+                                                      h = ph;
+                                                      break;
+                                                  }
+                                              }
+                                          }
                                       }
                                   }
                               }
@@ -282,7 +288,7 @@ jobs:
           with open("crates/catcursor/src/overlay.rs", "w") as f:
               f.write(o_code)
 
-          # 3. Patch main.rs
+          # 3. Patch main.rs (Selalu aktifkan libinput saat non-Hyprland)
           with open("crates/catcursor/src/main.rs", "r") as f:
               m_code = f.read()
 
@@ -302,7 +308,7 @@ jobs:
           old_init = 'let (mut mon_w, mut mon_h, mut reserved_bottom) = host.monitor_info();'
           new_init = '''let (mut mon_w, mut mon_h, mut reserved_bottom) = host.monitor_info();
               #[cfg(target_os = "linux")]
-              if env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() {
+              if host.cursor_pos().is_none() {
                   unsafe { cc_li_start(mon_w as f64, mon_h as f64); }
               }'''
 
@@ -346,7 +352,7 @@ jobs:
           with open("crates/catcursor/src/main.rs", "w") as f:
               f.write(m_code)
 
-          print("SUKSES: Patched build.rs, overlay.rs & main.rs untuk libinput!")
+          print("SUKSES: Patched untuk Universal Wayland + libinput!")
           EOF
 
       - name: Build release binaries
@@ -362,5 +368,5 @@ jobs:
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: catcursor-rs-linux-libinput
+          name: catcursor-rs-universal-wayland
           path: dist/
