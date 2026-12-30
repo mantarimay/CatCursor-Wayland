@@ -38,11 +38,23 @@ jobs:
           echo "APP_VER=${APP_VER}" >> $GITHUB_ENV
           echo "PKG_VER=${PKG_VER}" >> $GITHUB_ENV
 
-          # Cargo.toml wajib SemVer murni (0.1.0), sedangkan VERSION di main.rs memakai APP_VER
           BASE_SEMVER="${APP_VER%%~*}"
           BASE_SEMVER="${BASE_SEMVER%%-*}"
-          sed -i "s/^version = ".*"/version = "${BASE_SEMVER}"/" Cargo.toml
-          sed -i "s/const VERSION: &str = ".*";/const VERSION: \&str = "${APP_VER}";/" crates/catcursor/src/main.rs
+
+          python3 - << EOF
+          import re
+          with open("Cargo.toml", "r") as f:
+              c = f.read()
+          c = re.sub(r'^version\s*=\s*"[^"]*"', 'version = "${BASE_SEMVER}"', c, count=1, flags=re.M)
+          with open("Cargo.toml", "w") as f:
+              f.write(c)
+
+          with open("crates/catcursor/src/main.rs", "r") as f:
+              m = f.read()
+          m = re.sub(r'const VERSION: &str = "[^"]*";', 'const VERSION: &str = "${APP_VER}";', m, count=1)
+          with open("crates/catcursor/src/main.rs", "w") as f:
+              f.write(m)
+          EOF
 
       - name: Create cpp/libinput_shim.c
         run: |
@@ -425,7 +437,6 @@ jobs:
           DEB_ARCH="amd64"
           mkdir -p out out_rpm
 
-          # 1. Stage standar Linux FHS (/usr)
           STAGE="stage/usr"
           mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/icons/hicolor/scalable/apps" "$STAGE/share/catcursor"
           install -m 755 target/release/catcursor "$STAGE/bin/catcursor"
@@ -463,7 +474,6 @@ jobs:
           Categories=Settings;Utility;
           EOF
 
-          # 2. Build Fedora / openSUSE / RHEL (.rpm)
           mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
           cat << EOF > rpmbuild/SPECS/catcursor-rs.spec
           Name:           catcursor-rs
@@ -495,7 +505,6 @@ jobs:
           cp rpmbuild/RPMS/${ARCH}/*.rpm out_rpm/
           cp rpmbuild/RPMS/${ARCH}/*.rpm out/
 
-          # 3. Build Debian / Ubuntu (.deb) -> hanya untuk GitHub Release
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             mkdir -p deb_pkg/DEBIAN
             cp -r stage/usr deb_pkg/
@@ -516,7 +525,6 @@ jobs:
             chmod 755 deb_pkg/DEBIAN/postinst
             dpkg-deb --build deb_pkg "out/catcursor-rs_${PKG_VER}_${DEB_ARCH}.deb"
 
-            # 4. Build Arch Linux (.pkg.tar.zst) -> hanya untuk GitHub Release
             mkdir -p arch_pkg
             cp -r stage/usr arch_pkg/
             SIZE_BYTES=$(du -sb arch_pkg/usr | awk '{print $1}')
@@ -546,7 +554,6 @@ jobs:
           EOF
             tar --zstd -cf "out/catcursor-rs-${ARCH_VER}-1-${ARCH}.pkg.tar.zst" -C arch_pkg .PKGINFO .INSTALL usr
 
-            # 5. Build Universal Portable Tarball (.tar.gz) -> hanya untuk GitHub Release
             mkdir -p "portable/catcursor-rs-${APP_VER}-linux-${ARCH}"
             cp -r stage/usr/* "portable/catcursor-rs-${APP_VER}-linux-${ARCH}/"
             cat << 'EOF' > "portable/catcursor-rs-${APP_VER}-linux-${ARCH}/install-local.sh"
