@@ -1,4 +1,4 @@
-name: Build CatCursor-RS (Universal Wayland + libinput)
+name: Build CatCursor-RS (Universal Wayland + Full Touchpad libinput)
 
 on:
   workflow_dispatch:
@@ -30,6 +30,7 @@ jobs:
           #include <libinput.h>
           #include <libudev.h>
           #include <linux/input-event-codes.h>
+          #include <math.h>
           #include <poll.h>
           #include <pthread.h>
           #include <stdatomic.h>
@@ -51,11 +52,26 @@ jobs:
           static size_t g_ev_head = 0;
           static size_t g_ev_tail = 0;
 
+          /* State untuk swipe gesture 3/4 jari */
+          static int g_swipe_fingers = 0;
+          static double g_swipe_dx = 0.0;
+          static double g_swipe_dy = 0.0;
+          static bool g_swipe_triggered = false;
+
           static void push_ev(uint8_t code) {
               size_t next = (g_ev_head + 1) % 128;
               if (next != g_ev_tail) {
                   g_ev_queue[g_ev_head] = code;
                   g_ev_head = next;
+              }
+          }
+
+          static void configure_touchpad(struct libinput_device *dev) {
+              if (libinput_device_config_tap_get_finger_count(dev) > 0) {
+                  libinput_device_config_tap_set_enabled(dev, LIBINPUT_CONFIG_TAP_ENABLED);
+                  /* 1-tap = Left, 2-tap = Right, 3-tap = Middle */
+                  libinput_device_config_tap_set_button_map(dev, LIBINPUT_CONFIG_TAP_MAP_LRM);
+                  libinput_device_config_tap_set_drag_enabled(dev, LIBINPUT_CONFIG_DRAG_ENABLED);
               }
           }
 
@@ -102,6 +118,12 @@ jobs:
                   while ((ev = libinput_get_event(li)) != NULL) {
                       enum libinput_event_type type = libinput_event_get_type(ev);
 
+                      if (type == LIBINPUT_EVENT_DEVICE_ADDED) {
+                          configure_touchpad(libinput_event_get_device(ev));
+                          libinput_event_destroy(ev);
+                          continue;
+                      }
+
                       pthread_mutex_lock(&g_lock);
                       if (type == LIBINPUT_EVENT_POINTER_MOTION) {
                           struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
@@ -122,13 +144,46 @@ jobs:
                           if (btn == BTN_LEFT) push_ev(pressed ? 'L' : 'l');
                           else if (btn == BTN_RIGHT && pressed) push_ev('R');
                           else if (btn == BTN_MIDDLE && pressed) push_ev('M');
-                      } else if (type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL || type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER) {
+                      } else if (type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL ||
+                                 type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER ||
+                                 type == LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS) {
                           struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
+                          double v = 0.0, h = 0.0;
                           if (libinput_event_pointer_has_axis(p, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
-                              double v = libinput_event_pointer_get_scroll_value(p, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
-                              if (v < 0.0) push_ev('U');
-                              else if (v > 0.0) push_ev('D');
+                              v = libinput_event_pointer_get_scroll_value(p, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
                           }
+                          if (libinput_event_pointer_has_axis(p, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)) {
+                              h = libinput_event_pointer_get_scroll_value(p, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
+                          }
+                          /* Vertical scroll & Horizontal side-scroll */
+                          if (fabs(v) >= fabs(h) && fabs(v) > 0.1) {
+                              push_ev(v < 0.0 ? 'U' : 'D');
+                          } else if (fabs(h) > 0.1) {
+                              push_ev(h < 0.0 ? 'U' : 'D');
+                          }
+                      } else if (type == LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN) {
+                          struct libinput_event_gesture *g = libinput_event_get_gesture_event(ev);
+                          g_swipe_fingers = libinput_event_gesture_get_finger_count(g);
+                          g_swipe_dx = 0.0;
+                          g_swipe_dy = 0.0;
+                          g_swipe_triggered = false;
+                      } else if (type == LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE) {
+                          struct libinput_event_gesture *g = libinput_event_get_gesture_event(ev);
+                          g_swipe_dx += libinput_event_gesture_get_dx(g);
+                          g_swipe_dy += libinput_event_gesture_get_dy(g);
+                          if (!g_swipe_triggered && g_swipe_fingers >= 3) {
+                              if (fabs(g_swipe_dy) > 28.0) {
+                                  push_ev(g_swipe_dy < 0.0 ? 'U' : 'D');
+                                  g_swipe_triggered = true;
+                              } else if (fabs(g_swipe_dx) > 28.0) {
+                                  /* 3/4-finger swipe kiri/kanan: trigger roll atau meow */
+                                  push_ev(g_swipe_fingers == 4 ? 'm' : (g_swipe_dx < 0.0 ? 'U' : 'D'));
+                                  g_swipe_triggered = true;
+                              }
+                          }
+                      } else if (type == LIBINPUT_EVENT_GESTURE_SWIPE_END) {
+                          g_swipe_fingers = 0;
+                          g_swipe_triggered = false;
                       }
                       pthread_mutex_unlock(&g_lock);
                       libinput_event_destroy(ev);
@@ -195,7 +250,8 @@ jobs:
           old_link = 'println!("cargo:rustc-link-lib=dylib=wayland-client");'
           new_link = '''println!("cargo:rustc-link-lib=dylib=wayland-client");
               println!("cargo:rustc-link-lib=dylib=input");
-              println!("cargo:rustc-link-lib=dylib=udev");'''
+              println!("cargo:rustc-link-lib=dylib=udev");
+              println!("cargo:rustc-link-lib=dylib=m");'''
 
           assert old_link in b_code, "Target link di build.rs tidak ditemukan"
           b_code = b_code.replace(old_link, new_link, 1)
@@ -203,7 +259,7 @@ jobs:
           with open("crates/catcursor/build.rs", "w") as f:
               f.write(b_code)
 
-          # 2. Patch overlay.rs (Universal Wayland: tidak bergantung pada Hyprland / Niri CLI)
+          # 2. Patch overlay.rs
           with open("crates/catcursor/src/overlay.rs", "r") as f:
               o_code = f.read()
 
@@ -288,7 +344,7 @@ jobs:
           with open("crates/catcursor/src/overlay.rs", "w") as f:
               f.write(o_code)
 
-          # 3. Patch main.rs (Selalu aktifkan libinput saat non-Hyprland)
+          # 3. Patch main.rs
           with open("crates/catcursor/src/main.rs", "r") as f:
               m_code = f.read()
 
@@ -352,7 +408,7 @@ jobs:
           with open("crates/catcursor/src/main.rs", "w") as f:
               f.write(m_code)
 
-          print("SUKSES: Patched untuk Universal Wayland + libinput!")
+          print("SUKSES: Patched untuk Universal Wayland + Full Touchpad Gestures!")
           EOF
 
       - name: Build release binaries
@@ -368,5 +424,5 @@ jobs:
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: catcursor-rs-universal-wayland
+          name: catcursor-rs-universal-wayland-touchpad
           path: dist/
