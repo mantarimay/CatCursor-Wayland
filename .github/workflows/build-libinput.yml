@@ -1,0 +1,287 @@
+name: Build CatCursor-RS (Linux libinput)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libwayland-bin pkg-config libinput-dev libudev-dev gcc
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Create cpp/libinput_shim.c
+        run: |
+          cat << 'EOF' > cpp/libinput_shim.c
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <libinput.h>
+          #include <libudev.h>
+          #include <linux/input-event-codes.h>
+          #include <poll.h>
+          #include <pthread.h>
+          #include <stdatomic.h>
+          #include <stdbool.h>
+          #include <stdint.h>
+          #include <unistd.h>
+
+          static atomic_bool g_running = false;
+          static atomic_bool g_ready = false;
+          static pthread_t g_thread;
+          static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+          static double g_x = 683.0;
+          static double g_y = 384.0;
+          static double g_max_w = 1366.0;
+          static double g_max_h = 768.0;
+
+          static uint8_t g_ev_queue[128];
+          static size_t g_ev_head = 0;
+          static size_t g_ev_tail = 0;
+
+          static void push_ev(uint8_t code) {
+              size_t next = (g_ev_head + 1) % 128;
+              if (next != g_ev_tail) {
+                  g_ev_queue[g_ev_head] = code;
+                  g_ev_head = next;
+              }
+          }
+
+          static int open_restricted(const char *path, int flags, void *user_data) {
+              (void)user_data;
+              int fd = open(path, flags | O_CLOEXEC);
+              return fd < 0 ? -errno : fd;
+          }
+
+          static void close_restricted(int fd, void *user_data) {
+              (void)user_data;
+              close(fd);
+          }
+
+          static const struct libinput_interface li_iface = {
+              .open_restricted = open_restricted,
+              .close_restricted = close_restricted,
+          };
+
+          static void *libinput_worker(void *arg) {
+              (void)arg;
+              struct udev *udev = udev_new();
+              if (!udev) return NULL;
+
+              struct libinput *li = libinput_udev_create_context(&li_iface, NULL, udev);
+              if (!li) {
+                  udev_unref(udev);
+                  return NULL;
+              }
+              if (libinput_udev_assign_seat(li, "seat0") != 0) {
+                  libinput_unref(li);
+                  udev_unref(udev);
+                  return NULL;
+              }
+
+              atomic_store(&g_ready, true);
+              struct pollfd pfd = { .fd = libinput_get_fd(li), .events = POLLIN, .revents = 0 };
+
+              while (atomic_load(&g_running)) {
+                  if (poll(&pfd, 1, 200) <= 0) continue;
+                  if (libinput_dispatch(li) != 0) break;
+
+                  struct libinput_event *ev;
+                  while ((ev = libinput_get_event(li)) != NULL) {
+                      enum libinput_event_type type = libinput_event_get_type(ev);
+
+                      pthread_mutex_lock(&g_lock);
+                      if (type == LIBINPUT_EVENT_POINTER_MOTION) {
+                          struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
+                          g_x += libinput_event_pointer_get_dx(p);
+                          g_y += libinput_event_pointer_get_dy(p);
+                          if (g_x < 0.0) g_x = 0.0;
+                          if (g_y < 0.0) g_y = 0.0;
+                          if (g_x > g_max_w) g_x = g_max_w;
+                          if (g_y > g_max_h) g_y = g_max_h;
+                      } else if (type == LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE) {
+                          struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
+                          g_x = libinput_event_pointer_get_absolute_x_transformed(p, (uint32_t)g_max_w);
+                          g_y = libinput_event_pointer_get_absolute_y_transformed(p, (uint32_t)g_max_h);
+                      } else if (type == LIBINPUT_EVENT_POINTER_BUTTON) {
+                          struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
+                          uint32_t btn = libinput_event_pointer_get_button(p);
+                          bool pressed = libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED;
+                          if (btn == BTN_LEFT) push_ev(pressed ? 'L' : 'l');
+                          else if (btn == BTN_RIGHT && pressed) push_ev('R');
+                          else if (btn == BTN_MIDDLE && pressed) push_ev('M');
+                      } else if (type == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL || type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER) {
+                          struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
+                          if (libinput_event_pointer_has_axis(p, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)) {
+                              double v = libinput_event_pointer_get_scroll_value(p, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
+                              if (v < 0.0) push_ev('U');
+                              else if (v > 0.0) push_ev('D');
+                          }
+                      }
+                      pthread_mutex_unlock(&g_lock);
+                      libinput_event_destroy(ev);
+                  }
+              }
+
+              libinput_unref(li);
+              udev_unref(udev);
+              return NULL;
+          }
+
+          void cc_li_start(double w, double h) {
+              if (atomic_exchange(&g_running, true)) return;
+              g_max_w = w > 1.0 ? w : 1366.0;
+              g_max_h = h > 1.0 ? h : 768.0;
+              g_x = g_max_w * 0.5;
+              g_y = g_max_h * 0.5;
+              pthread_create(&g_thread, NULL, libinput_worker, NULL);
+          }
+
+          void cc_li_set_bounds(double w, double h) {
+              pthread_mutex_lock(&g_lock);
+              if (w > 1.0) g_max_w = w;
+              if (h > 1.0) g_max_h = h;
+              pthread_mutex_unlock(&g_lock);
+          }
+
+          bool cc_li_cursor_pos(double *out_x, double *out_y) {
+              if (!atomic_load(&g_ready)) return false;
+              pthread_mutex_lock(&g_lock);
+              *out_x = g_x;
+              *out_y = g_y;
+              pthread_mutex_unlock(&g_lock);
+              return true;
+          }
+
+          size_t cc_li_poll_events(uint8_t *buf, size_t max_len) {
+              size_t count = 0;
+              pthread_mutex_lock(&g_lock);
+              while (count < max_len && g_ev_tail != g_ev_head) {
+                  buf[count++] = g_ev_queue[g_ev_tail];
+                  g_ev_tail = (g_ev_tail + 1) % 128;
+              }
+              pthread_mutex_unlock(&g_lock);
+              return count;
+          }
+          EOF
+
+      - name: Patch crates/catcursor/build.rs and crates/catcursor/src/main.rs
+        run: |
+          python3 - << 'EOF'
+          # 1. Patch build.rs
+          with open("crates/catcursor/build.rs", "r") as f:
+              b_code = f.read()
+
+          old_ar = 'run(Command::new("ar").args(["rcs"]).arg(&lib).arg(&shim_o).arg(&xdg_o).arg(&ls_o), "ar libcatcursor_shim.a");'
+          new_ar = '''let li_o = out_dir.join("libinput_shim.o");
+              run(Command::new("gcc").args(["-O2", "-Wall", "-Wextra", "-fPIC", "-c"]).arg(cpp_dir.join("libinput_shim.c")).arg("-o").arg(&li_o), "gcc libinput_shim.c");
+              run(Command::new("ar").args(["rcs"]).arg(&lib).arg(&shim_o).arg(&li_o).arg(&xdg_o).arg(&ls_o), "ar libcatcursor_shim.a");'''
+
+          assert old_ar in b_code, "Target ar di build.rs tidak ditemukan"
+          b_code = b_code.replace(old_ar, new_ar, 1)
+
+          old_link = 'println!("cargo:rustc-link-lib=dylib=wayland-client");'
+          new_link = '''println!("cargo:rustc-link-lib=dylib=wayland-client");
+              println!("cargo:rustc-link-lib=dylib=input");
+              println!("cargo:rustc-link-lib=dylib=udev");'''
+
+          assert old_link in b_code, "Target link di build.rs tidak ditemukan"
+          b_code = b_code.replace(old_link, new_link, 1)
+
+          with open("crates/catcursor/build.rs", "w") as f:
+              f.write(b_code)
+
+          # 2. Patch main.rs
+          with open("crates/catcursor/src/main.rs", "r") as f:
+              m_code = f.read()
+
+          ffi_decl = '''#[cfg(target_os = "linux")]
+          unsafe extern "C" {
+              fn cc_li_start(w: f64, h: f64);
+              fn cc_li_set_bounds(w: f64, h: f64);
+              fn cc_li_cursor_pos(out_x: *mut f64, out_y: *mut f64) -> bool;
+              fn cc_li_poll_events(buf: *mut u8, max_len: usize) -> usize;
+          }
+
+          static RUNNING: AtomicBool = AtomicBool::new(true);'''
+
+          assert 'static RUNNING: AtomicBool = AtomicBool::new(true);' in m_code, "Target RUNNING di main.rs tidak ditemukan"
+          m_code = m_code.replace('static RUNNING: AtomicBool = AtomicBool::new(true);', ffi_decl, 1)
+
+          old_init = 'let (mut mon_w, mut mon_h, mut reserved_bottom) = host.monitor_info();'
+          new_init = '''let (mut mon_w, mut mon_h, mut reserved_bottom) = host.monitor_info();
+              #[cfg(target_os = "linux")]
+              if env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() {
+                  unsafe { cc_li_start(mon_w as f64, mon_h as f64); }
+              }'''
+
+          assert old_init in m_code, "Target monitor_info di main.rs tidak ditemukan"
+          m_code = m_code.replace(old_init, new_init, 1)
+
+          old_bounds = 'eng.set_bounds(mon_w as f64, mon_h as f64);'
+          new_bounds = '''eng.set_bounds(mon_w as f64, mon_h as f64);
+                      #[cfg(target_os = "linux")]
+                      unsafe { cc_li_set_bounds(mon_w as f64, mon_h as f64); }'''
+
+          assert old_bounds in m_code, "Target set_bounds di main.rs tidak ditemukan"
+          m_code = m_code.replace(old_bounds, new_bounds, 1)
+
+          old_pos = 'if let Some((nx, ny)) = host.cursor_pos() {'
+          new_pos = '''let pos = host.cursor_pos().or_else(|| {
+                  #[cfg(target_os = "linux")]
+                  {
+                      let (mut lx, mut ly) = (0.0, 0.0);
+                      if unsafe { cc_li_cursor_pos(&mut lx, &mut ly) } {
+                          return Some((lx, ly));
+                      }
+                  }
+                  None
+              });
+              if let Some((nx, ny)) = pos {'''
+
+          assert old_pos in m_code, "Target cursor_pos di main.rs tidak ditemukan"
+          m_code = m_code.replace(old_pos, new_pos, 1)
+
+          old_ev = 'let n = host.poll_events(&mut ev_buf);'
+          new_ev = '''let mut n = host.poll_events(&mut ev_buf);
+              #[cfg(target_os = "linux")]
+              if n < ev_buf.len() {
+                  n += unsafe { cc_li_poll_events(ev_buf[n..].as_mut_ptr(), ev_buf.len() - n) };
+              }'''
+
+          assert old_ev in m_code, "Target poll_events di main.rs tidak ditemukan"
+          m_code = m_code.replace(old_ev, new_ev, 1)
+
+          with open("crates/catcursor/src/main.rs", "w") as f:
+              f.write(m_code)
+
+          print("SUKSES: Patched build.rs & main.rs untuk libinput!")
+          EOF
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Package artifacts
+        run: |
+          mkdir -p dist
+          cp target/release/catcursor dist/
+          cp target/release/catcursor-ev dist/
+          chmod +x dist/catcursor dist/catcursor-ev
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: catcursor-rs-linux-libinput
+          path: dist/
